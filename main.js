@@ -1,91 +1,148 @@
-let myChart = null; 
+let myChart = null;
+let cachedParsedData = null;
+let currentCategory = 'all';
 
-// ▼▼ ご自身のスプレッドシートのCSV公開URLを入れてください ▼▼
-const SHEET_CSV_URL = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vQ2AWXZa2ue3nvb2vg8XW8cAu71uFZPXCFYPOgwWtDrQkdCo5aUGNZujbsyP_-8dWOVl1Npjj6rnbt_/pub?gid=0&single=true&output=csv';
-// ▲▲▲▲▲▲▲▲▲▲▲▲▲▲▲▲▲▲▲▲▲▲▲▲▲▲▲▲▲▲▲▲▲▲
+// リポジトリ内のデータファイル（TSV・CSVどちらの形式でも自動判別）
+const DATA_FILE_URL = 'data.tsv';
+const INSIGHT_FILE_URL = 'insight.txt';
+
+// グラフ用の視認性の高いカラーパレット
+const CHART_COLORS = [
+    '#e63946', '#f4a261', '#e9c46a', '#2a9d8f',
+    '#457b9d', '#6c5ce7', '#00b4d8', '#ff6b6b',
+    '#ff9f1c', '#2ec4b6', '#8338ec', '#3a86ff'
+];
 
 document.addEventListener('DOMContentLoaded', () => {
-    loadDashboardData();
+    // 価格データとAI予測を独立して読み込む（片方が失敗しても巻き添えにしない）
+    loadPriceData();
+    loadInsightData();
 });
 
-async function loadDashboardData() {
+// 1. 価格データ（data.tsv）の読み込み → グラフ＆直近12ヶ月表の生成
+async function loadPriceData() {
     try {
-        // キャッシュ（古いデータ）を無視して必ず最新を取りに行くおまじない
-        const noCacheParam = `?_=${Date.now()}`;
-        const csvFetchUrl = SHEET_CSV_URL.includes('?') ? `${SHEET_CSV_URL}&_=${Date.now()}` : `${SHEET_CSV_URL}${noCacheParam}`;
+        const noCache = `?_=${Date.now()}`;
+        const response = await fetch(`${DATA_FILE_URL}${noCache}`, { cache: 'no-store' });
+        if (!response.ok) throw new Error(`${DATA_FILE_URL} の取得に失敗しました`);
+        const rawText = await response.text();
 
-        // 1. CSVデータの読み込み
-        const csvResponse = await fetch(csvFetchUrl, { cache: 'no-store' });
-        if (!csvResponse.ok) throw new Error('CSVの取得に失敗しました');
-        const csvText = await csvResponse.text();
-        
-        const parsedData = parseCSV(csvText);
-        drawChart(parsedData);
+        cachedParsedData = parsePriceData(rawText);
+        if (cachedParsedData.labels.length === 0) {
+            throw new Error('有効な価格データが見つかりませんでした');
+        }
 
-        // 2. AI予測テキスト（insight.txt）の読み込み（こちらも強制最新）
-        const txtResponse = await fetch(`insight.txt${noCacheParam}`, { cache: 'no-store' });
-        if (!txtResponse.ok) throw new Error('insight.txtが見つかりません');
-        const insightText = await txtResponse.text();
-        
-        document.getElementById('prediction-text').innerText = insightText;
-
+        drawChart(cachedParsedData);
+        renderTable(cachedParsedData, currentCategory);
     } catch (error) {
-        console.error("データの読み込みエラー:", error);
-        document.getElementById('prediction-text').innerText = "データの読み込みに失敗しました。";
+        console.error('価格データ読み込みエラー:', error);
+        document.getElementById('table-container').innerHTML =
+            '<p style="padding: 12px; margin: 0; color: #c00;">価格データの読み込みに失敗しました。</p>';
     }
 }
 
-// カンマ付き数字（"15,700"など）にも対応したCSV分割関数
-function splitCSVRow(text) {
-    let result = [];
+// 2. AI予測テキスト（insight.txt）の読み込み
+async function loadInsightData() {
+    try {
+        const noCache = `?_=${Date.now()}`;
+        const response = await fetch(`${INSIGHT_FILE_URL}${noCache}`, { cache: 'no-store' });
+        if (!response.ok) throw new Error(`${INSIGHT_FILE_URL} の取得に失敗しました`);
+        const insightText = await response.text();
+
+        document.getElementById('prediction-text').innerText = insightText;
+    } catch (error) {
+        console.error('AI予測読み込みエラー:', error);
+        document.getElementById('prediction-text').innerText = '予測データの読み込みに失敗しました。';
+    }
+}
+
+// TSV（タブ区切り）およびCSV（カンマ区切り・引用符付き）対応の行分割
+function splitDataRow(line, isTSV) {
+    if (isTSV) {
+        return line.split('\t').map(cell => cell.trim().replace(/^"|"$/g, ''));
+    }
+    const result = [];
     let current = '';
     let inQuotes = false;
-    for (let i = 0; i < text.length; i++) {
-        let char = text[i];
+    for (let i = 0; i < line.length; i++) {
+        const char = line[i];
         if (char === '"') {
-            inQuotes = !inQuotes; // ダブルクォーテーションの中かどうかを判定
+            inQuotes = !inQuotes;
         } else if (char === ',' && !inQuotes) {
-            result.push(current);
+            result.push(current.trim());
             current = '';
         } else {
             current += char;
         }
     }
-    result.push(current);
+    result.push(current.trim());
     return result;
 }
 
-// CSVパーサー（カンマ付き数字＆最新12ヶ月抽出対応）
-function parseCSV(csvText) {
-    const lines = csvText.trim().split('\n');
-    const headers = splitCSVRow(lines[0].trim());
+// データ解析（年・月列の自動結合＆直近12ヶ月抽出）
+function parsePriceData(rawText) {
+    const lines = rawText
+        .replace(/\r\n/g, '\n')
+        .replace(/\r/g, '\n')
+        .trim()
+        .split('\n')
+        .filter(line => line.trim() !== '');
+
+    if (lines.length < 2) {
+        return { labels: [], datasets: [] };
+    }
+
+    const isTSV = lines[0].includes('\t');
+    const headers = splitDataRow(lines[0], isTSV);
+
+    // 1列目が「年」、2列目が「月」の場合は自動で「YYYY/MM」ラベルに結合する
+    const hasYearMonthCols =
+        headers.length >= 3 &&
+        headers[0].includes('年') &&
+        headers[1].includes('月');
+
+    const dataStartIndex = hasYearMonthCols ? 2 : 1;
 
     let labels = [];
     const datasets = [];
 
-    for (let i = 1; i < headers.length; i++) {
+    for (let i = dataStartIndex; i < headers.length; i++) {
+        const colorIndex = (i - dataStartIndex) % CHART_COLORS.length;
+        const color = CHART_COLORS[colorIndex];
         datasets.push({
             label: headers[i].trim(),
             data: [],
+            borderColor: color,
+            backgroundColor: color + '33',
             borderWidth: 2,
+            pointRadius: 3,
             tension: 0.1,
-            hidden: false 
+            hidden: false
         });
     }
 
     for (let i = 1; i < lines.length; i++) {
-        if (lines[i].trim() === '') continue;
+        const row = splitDataRow(lines[i], isTSV);
+        if (row.length <= dataStartIndex) continue;
 
-        // 改良版の分割関数を使って行を読み込む
-        const row = splitCSVRow(lines[i].trim());
-        
-        if (row.length === headers.length) {
-            labels.push(row[0].trim());
-            for (let j = 1; j < row.length; j++) {
-                // カンマやダブルクォーテーションを取り除いて純粋な数字にする
-                const value = parseInt(row[j].replace(/[^0-9]/g, ''), 10);
-                datasets[j - 1].data.push(isNaN(value) ? 0 : value);
-            }
+        let label = '';
+        if (hasYearMonthCols) {
+            const year = row[0].replace(/[^0-9]/g, '');
+            const month = row[1].replace(/[^0-9]/g, '');
+            if (!year || !month) continue;
+            label = `${year}/${month.padStart(2, '0')}`;
+        } else {
+            label = row[0];
+            if (!label) continue;
+        }
+
+        labels.push(label);
+
+        for (let j = dataStartIndex; j < headers.length; j++) {
+            const rawCell = row[j] !== undefined ? row[j] : '';
+            const cleaned = rawCell.replace(/[^0-9.-]/g, '');
+            const value = cleaned === '' ? null : Number(cleaned);
+            datasets[j - dataStartIndex].data.push(isNaN(value) ? null : value);
         }
     }
 
@@ -101,8 +158,23 @@ function parseCSV(csvText) {
     return { labels, datasets };
 }
 
+// カテゴリ判定（グラフと表で共通利用）
+function isCategoryMatch(label, category) {
+    if (category === 'all') return true;
+    if (category === 'gohan') return label.includes('合板');
+    if (category === 'chip') return label.includes('チップ');
+    if (category === 'seizai') return !label.includes('合板') && !label.includes('チップ');
+    return true;
+}
+
 // グラフ描画
 function drawChart(parsedData) {
+    if (typeof Chart === 'undefined') {
+        document.getElementById('chart-container').innerHTML =
+            '<div class="chart-error">グラフ描画ライブラリ（chart.umd.min.js）が読み込めませんでした。下の価格一覧表をご確認ください。</div>';
+        return;
+    }
+
     const ctx = document.getElementById('priceChart').getContext('2d');
     if (myChart) myChart.destroy();
 
@@ -117,30 +189,86 @@ function drawChart(parsedData) {
             maintainAspectRatio: false,
             plugins: {
                 legend: { position: 'top' },
-                tooltip: { mode: 'index', intersect: false }
+                tooltip: {
+                    mode: 'index',
+                    intersect: false,
+                    callbacks: {
+                        label: (context) => {
+                            const val = context.parsed.y;
+                            const formatted = val !== null ? val.toLocaleString() + ' 円/㎥' : '-';
+                            return `${context.dataset.label}: ${formatted}`;
+                        }
+                    }
+                }
             },
             scales: {
                 y: {
                     beginAtZero: false,
-                    title: { display: true, text: '価格 (円/㎥)' }
+                    title: { display: true, text: '価格 (円/㎥)' },
+                    ticks: {
+                        callback: (value) => value.toLocaleString()
+                    }
                 }
             }
         }
     });
 }
 
-// 絞り込みボタン機能
-function filterCategory(category) {
-    if (!myChart) return;
-    myChart.data.datasets.forEach((dataset) => {
-        const label = dataset.label;
-        let show = false;
-        if (category === 'all') show = true;
-        else if (category === 'gohan') show = label.includes('合板');
-        else if (category === 'chip') show = label.includes('チップ');
-        else if (category === 'seizai') show = !label.includes('合板') && !label.includes('チップ');
-        
-        dataset.hidden = !show; 
+// 直近12ヶ月のHTML表を描画（最新月が一番上）
+function renderTable(parsedData, category) {
+    const container = document.getElementById('table-container');
+    const visibleDatasets = parsedData.datasets.filter(ds => isCategoryMatch(ds.label, category));
+
+    let html = '<table class="price-table"><thead><tr><th>年月</th>';
+    visibleDatasets.forEach(ds => {
+        html += `<th>${escapeHtml(ds.label)}</th>`;
     });
-    myChart.update();
+    html += '</tr></thead><tbody>';
+
+    // 新しい月が上に来るよう逆順で出力
+    for (let i = parsedData.labels.length - 1; i >= 0; i--) {
+        html += `<tr><td>${escapeHtml(parsedData.labels[i])}</td>`;
+        visibleDatasets.forEach(ds => {
+            const val = ds.data[i];
+            const cellText = val !== null && val !== undefined ? val.toLocaleString() : '-';
+            html += `<td>${cellText}</td>`;
+        });
+        html += '</tr>';
+    }
+
+    html += '</tbody></table>';
+    container.innerHTML = html;
+}
+
+// 絞り込みボタン機能（グラフと表の両方を連動更新）
+function filterCategory(category, btnElement) {
+    currentCategory = category;
+
+    // ボタンの選択状態（active）を更新
+    if (btnElement) {
+        document.querySelectorAll('.filter-buttons button').forEach(btn => {
+            btn.classList.remove('active');
+        });
+        btnElement.classList.add('active');
+    }
+
+    if (myChart) {
+        myChart.data.datasets.forEach((dataset) => {
+            dataset.hidden = !isCategoryMatch(dataset.label, category);
+        });
+        myChart.update();
+    }
+
+    if (cachedParsedData) {
+        renderTable(cachedParsedData, category);
+    }
+}
+
+// HTMLエスケープ用ヘルパー
+function escapeHtml(str) {
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
 }
